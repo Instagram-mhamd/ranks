@@ -1,0 +1,54 @@
+name: Build NetworkRanks Plugins
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build NetworkRanks (Paper + Proxy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Build NetworkRanks-Paper & NetworkRanks-Proxy
+        run: |
+          PAPER_POM=$(find . -maxdepth 4 -name "pom.xml" -path "*/network-ranks-paper/*" | head -n 1)
+          PROXY_POM=$(find . -maxdepth 4 -name "pom.xml" -path "*/network-ranks-proxy/*" | head -n 1)
+          if [ -z "$PAPER_POM" ] || [ -z "$PROXY_POM" ]; then
+            echo "ERROR: Could not find network-ranks-paper or network-ranks-proxy!"
+            exit 1
+          fi
+          PAPER_DIR=$(dirname "$PAPER_POM")
+          PROXY_DIR=$(dirname "$PROXY_POM")
+
+          mkdir -p dist
+          (cd "$PAPER_DIR" && mvn -B clean package)
+          cp "$PAPER_DIR"/target/NetworkRanks-Paper-*.jar dist/
+
+          (cd "$PROXY_DIR" && mvn -B clean package)
+          cp "$PROXY_DIR"/target/NetworkRanks-Proxy-*.jar dist/
+
+          (cd dist && zip -r NetworkRanks-All.zip *.jar)
+
+      - name: Upload Compiled JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetworkRanks-Release
+          path: |
+            dist/NetworkRanks-Paper-*.jar
+            dist/NetworkRanks-Proxy-*.jar
+            dist/NetworkRanks-All.zip
+          retention-days: 30
