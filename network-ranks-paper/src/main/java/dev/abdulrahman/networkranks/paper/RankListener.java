@@ -27,7 +27,12 @@ public final class RankListener implements Listener {
                 if (player.isOnline()) {
                     plugin.getProxyMessenger().requestRank(player);
                 }
-            }, 10L);
+            }, 15L);
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (player.isOnline()) {
+                    plugin.getProxyMessenger().requestRank(player);
+                }
+            }, 40L);
         }
     }
 

@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 public final class VelocityRanksProxy {
 
     private static final MinecraftChannelIdentifier CHANNEL = MinecraftChannelIdentifier.from(ProxyRankDatabase.CHANNEL);
+    private static final MinecraftChannelIdentifier SMPCORE_CHANNEL = MinecraftChannelIdentifier.from(ProxyRankDatabase.SMPCORE_CHANNEL);
 
     private final ProxyServer server;
     private final Logger logger;
@@ -45,7 +46,7 @@ public final class VelocityRanksProxy {
 
     @Subscribe
     public void onProxyInit(ProxyInitializeEvent event) {
-        server.getChannelRegistrar().register(CHANNEL);
+        server.getChannelRegistrar().register(CHANNEL, SMPCORE_CHANNEL);
         server.getCommandManager().register(
                 server.getCommandManager().metaBuilder("netrank").plugin(this).build(),
                 new SimpleCommand() {
@@ -53,8 +54,8 @@ public final class VelocityRanksProxy {
                     public void execute(Invocation invocation) {
                         String[] args = invocation.arguments();
                         if (args.length == 1 && args[0].equalsIgnoreCase("resetall")) {
-                            db.clearAllRanks();
-                            broadcastPayload(ProxyRankDatabase.encodeResetAll());
+                            long epoch = db.clearAllRanks();
+                            broadcastPayload(ProxyRankDatabase.encodeResetAll(epoch));
                             invocation.source().sendMessage(Component.text("Cleared all stored network ranks across all servers.", NamedTextColor.GREEN));
                             return;
                         }
@@ -64,17 +65,25 @@ public final class VelocityRanksProxy {
                         }
                         String targetName = args[0];
                         String rankId = args[1];
-                        UUID uuid = server.getPlayer(targetName)
-                                .map(Player::getUniqueId)
-                                .orElseGet(() -> db.findUuidByName(targetName));
-                        if (uuid == null) {
-                            db.setPendingNameRank(targetName, rankId);
-                            invocation.source().sendMessage(Component.text("Queued rank [" + rankId + "] for " + targetName + " upon next join.", NamedTextColor.AQUA));
+                        Player online = server.getPlayer(targetName).orElse(null);
+                        UUID uuid = online != null ? online.getUniqueId() : db.findUuidByName(targetName);
+                        String exactName = online != null ? online.getUsername() : targetName;
+                        if (rankId.equalsIgnoreCase("Member")) {
+                            db.removeRank(uuid, exactName);
+                            broadcastPayload(ProxyRankDatabase.encodeReset(
+                                    uuid != null ? uuid : new UUID(0L, 0L), exactName, db.getResetEpoch()));
+                            invocation.source().sendMessage(Component.text("Reset rank for " + exactName + " to Member across all servers.", NamedTextColor.GREEN));
                             return;
                         }
-                        db.setRank(uuid, rankId);
-                        broadcastRank(uuid, rankId);
-                        invocation.source().sendMessage(Component.text("Synced rank [" + rankId + "] for " + targetName + " across all servers.", NamedTextColor.GREEN));
+                        if (uuid == null) {
+                            db.setPendingNameRank(exactName, rankId);
+                            broadcastPayload(ProxyRankDatabase.encodeSync(new UUID(0L, 0L), exactName, rankId, db.getResetEpoch()));
+                            invocation.source().sendMessage(Component.text("Queued rank [" + rankId + "] for " + exactName + " across network.", NamedTextColor.AQUA));
+                            return;
+                        }
+                        db.setRank(uuid, exactName, rankId);
+                        broadcastRank(uuid, exactName, rankId);
+                        invocation.source().sendMessage(Component.text("Synced rank [" + rankId + "] for " + exactName + " across all servers.", NamedTextColor.GREEN));
                     }
 
                     @Override
@@ -83,7 +92,7 @@ public final class VelocityRanksProxy {
                     }
                 }
         );
-        logger.info("NetworkRanks-Proxy (Velocity) enabled successfully.");
+        logger.info("NetworkRanks-Proxy (Velocity) enabled successfully (channels: netranks:sync & smpcore:ranks).");
     }
 
     @Subscribe
@@ -92,19 +101,25 @@ public final class VelocityRanksProxy {
         db.recordName(player.getUniqueId(), player.getUsername());
         String pending = db.consumePendingNameRank(player.getUsername());
         if (pending != null && !pending.isBlank()) {
-            db.setRank(player.getUniqueId(), pending);
+            db.setRank(player.getUniqueId(), player.getUsername(), pending);
         }
-        String stored = db.getRank(player.getUniqueId());
-        if (stored == null || stored.isBlank()) return;
 
-        server.getScheduler().buildTask(this, () -> player.getCurrentServer().ifPresent(conn ->
-                conn.sendPluginMessage(CHANNEL, ProxyRankDatabase.encodeSync(player.getUniqueId(), stored))
-        )).delay(250, TimeUnit.MILLISECONDS).schedule();
+        Runnable pushTask = () -> {
+            String stored = db.getRank(player.getUniqueId(), player.getUsername());
+            long epoch = db.getResetEpoch();
+            byte[] payload = (stored != null && !stored.isBlank())
+                    ? ProxyRankDatabase.encodeSync(player.getUniqueId(), player.getUsername(), stored, epoch)
+                    : ProxyRankDatabase.encodeNone(player.getUniqueId(), player.getUsername(), epoch);
+            player.getCurrentServer().ifPresent(conn -> sendBoth(conn, payload));
+        };
+
+        server.getScheduler().buildTask(this, pushTask).delay(500, TimeUnit.MILLISECONDS).schedule();
+        server.getScheduler().buildTask(this, pushTask).delay(1500, TimeUnit.MILLISECONDS).schedule();
     }
 
     @Subscribe
     public void onPluginMessage(PluginMessageEvent event) {
-        if (!CHANNEL.equals(event.getIdentifier())) return;
+        if (!CHANNEL.equals(event.getIdentifier()) && !SMPCORE_CHANNEL.equals(event.getIdentifier())) return;
         event.setResult(PluginMessageEvent.ForwardResult.handled());
 
         if (!(event.getSource() instanceof ServerConnection sourceServer)) {
@@ -112,21 +127,28 @@ public final class VelocityRanksProxy {
         }
 
         if (ProxyRankDatabase.isResetAll(event.getData())) {
-            db.clearAllRanks();
-            broadcastPayload(ProxyRankDatabase.encodeResetAll());
+            long epoch = db.clearAllRanks();
+            broadcastPayload(ProxyRankDatabase.encodeResetAll(epoch));
             return;
         }
 
         ProxyRankDatabase.RankNamePacket namePacket = ProxyRankDatabase.decodeNamePacket(event.getData());
         if (namePacket != null) {
-            UUID resolved = server.getPlayer(namePacket.playerName())
-                    .map(Player::getUniqueId)
-                    .orElseGet(() -> db.findUuidByName(namePacket.playerName()));
+            Player online = server.getPlayer(namePacket.playerName()).orElse(null);
+            UUID resolved = online != null ? online.getUniqueId() : db.findUuidByName(namePacket.playerName());
+            String exactName = online != null ? online.getUsername() : namePacket.playerName();
+            if (namePacket.rankId().equalsIgnoreCase("Member")) {
+                db.removeRank(resolved, exactName);
+                broadcastPayload(ProxyRankDatabase.encodeReset(
+                        resolved != null ? resolved : new UUID(0L, 0L), exactName, db.getResetEpoch()));
+                return;
+            }
             if (resolved != null) {
-                db.setRank(resolved, namePacket.rankId());
-                broadcastRank(resolved, namePacket.rankId());
+                db.setRank(resolved, exactName, namePacket.rankId());
+                broadcastRank(resolved, exactName, namePacket.rankId());
             } else {
-                db.setPendingNameRank(namePacket.playerName(), namePacket.rankId());
+                db.setPendingNameRank(exactName, namePacket.rankId());
+                broadcastPayload(ProxyRankDatabase.encodeSync(new UUID(0L, 0L), exactName, namePacket.rankId(), db.getResetEpoch()));
             }
             return;
         }
@@ -134,28 +156,50 @@ public final class VelocityRanksProxy {
         ProxyRankDatabase.RankPacket packet = ProxyRankDatabase.decode(event.getData());
         if (packet == null) return;
 
+        Player onlineByUuid = server.getPlayer(packet.uuid()).orElse(null);
+        String resolvedName = !packet.playerName().isEmpty()
+                ? packet.playerName()
+                : (onlineByUuid != null ? onlineByUuid.getUsername() : "");
+
+        if (!resolvedName.isEmpty()) {
+            db.recordName(packet.uuid(), resolvedName);
+        }
+
         if ("GET".equals(packet.action())) {
-            String stored = db.getRank(packet.uuid());
-            if (stored != null && !stored.isBlank()) {
-                sourceServer.sendPluginMessage(CHANNEL, ProxyRankDatabase.encodeSync(packet.uuid(), stored));
-            }
+            String stored = db.getRank(packet.uuid(), resolvedName);
+            long epoch = db.getResetEpoch();
+            byte[] payload = (stored != null && !stored.isBlank())
+                    ? ProxyRankDatabase.encodeSync(packet.uuid(), resolvedName, stored, epoch)
+                    : ProxyRankDatabase.encodeNone(packet.uuid(), resolvedName, epoch);
+            sendBoth(sourceServer, payload);
         } else if ("RESET".equals(packet.action())) {
-            db.removeRank(packet.uuid());
-            broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid()));
+            db.removeRank(packet.uuid(), resolvedName);
+            broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid(), resolvedName, db.getResetEpoch()));
         } else if ("SET".equals(packet.action()) && !packet.rankId().isEmpty()) {
-            db.setRank(packet.uuid(), packet.rankId());
-            broadcastRank(packet.uuid(), packet.rankId());
+            if (packet.rankId().equalsIgnoreCase("Member")) {
+                db.removeRank(packet.uuid(), resolvedName);
+                broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid(), resolvedName, db.getResetEpoch()));
+            } else {
+                db.setRank(packet.uuid(), resolvedName, packet.rankId());
+                broadcastRank(packet.uuid(), resolvedName, packet.rankId());
+            }
         }
     }
 
-    private void broadcastRank(UUID uuid, String rankId) {
-        broadcastPayload(ProxyRankDatabase.encodeSync(uuid, rankId));
+    private void sendBoth(ServerConnection conn, byte[] payload) {
+        conn.sendPluginMessage(CHANNEL, payload);
+        conn.sendPluginMessage(SMPCORE_CHANNEL, payload);
+    }
+
+    private void broadcastRank(UUID uuid, String playerName, String rankId) {
+        broadcastPayload(ProxyRankDatabase.encodeSync(uuid, playerName, rankId, db.getResetEpoch()));
     }
 
     private void broadcastPayload(byte[] payload) {
         for (RegisteredServer srv : server.getAllServers()) {
             if (!srv.getPlayersConnected().isEmpty()) {
                 srv.sendPluginMessage(CHANNEL, payload);
+                srv.sendPluginMessage(SMPCORE_CHANNEL, payload);
             }
         }
     }

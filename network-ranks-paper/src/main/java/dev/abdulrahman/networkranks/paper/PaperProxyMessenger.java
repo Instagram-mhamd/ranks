@@ -41,22 +41,23 @@ public final class PaperProxyMessenger implements PluginMessageListener {
     public void requestRank(Player player) {
         if (player == null || !player.isOnline()) return;
         flushPending(player);
-        byte[] payload = ("GET|" + player.getUniqueId()).getBytes(StandardCharsets.UTF_8);
+        byte[] payload = ("GET|" + player.getUniqueId() + "|" + player.getName()).getBytes(StandardCharsets.UTF_8);
         player.sendPluginMessage(plugin, CHANNEL, payload);
     }
 
-    public void pushRank(UUID uuid, String rankId) {
+    public void pushRank(UUID uuid, String playerName, String rankId) {
         if (uuid == null || rankId == null || rankId.isBlank()) return;
         pendingResets.remove(uuid);
+        String safeName = (playerName == null || playerName.isBlank()) ? "-" : playerName.trim();
         Player carrier = Bukkit.getPlayer(uuid);
         if (carrier == null || !carrier.isOnline()) {
             carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
         }
         if (carrier != null && carrier.isOnline()) {
-            byte[] payload = ("SET|" + uuid + "|" + rankId).getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ("SET|" + uuid + "|" + safeName + "|" + rankId).getBytes(StandardCharsets.UTF_8);
             carrier.sendPluginMessage(plugin, CHANNEL, payload);
         } else {
-            pendingPushes.put(uuid, rankId);
+            pendingPushes.put(uuid, safeName + "|" + rankId);
         }
     }
 
@@ -73,15 +74,16 @@ public final class PaperProxyMessenger implements PluginMessageListener {
         }
     }
 
-    public void pushReset(UUID uuid) {
+    public void pushReset(UUID uuid, String playerName) {
         if (uuid == null) return;
         pendingPushes.remove(uuid);
+        String safeName = (playerName == null || playerName.isBlank()) ? "-" : playerName.trim();
         Player carrier = Bukkit.getPlayer(uuid);
         if (carrier == null || !carrier.isOnline()) {
             carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
         }
         if (carrier != null && carrier.isOnline()) {
-            byte[] payload = ("RESET|" + uuid).getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ("RESET|" + uuid + "|" + safeName).getBytes(StandardCharsets.UTF_8);
             carrier.sendPluginMessage(plugin, CHANNEL, payload);
         } else {
             pendingResets.add(uuid);
@@ -94,8 +96,7 @@ public final class PaperProxyMessenger implements PluginMessageListener {
         pendingResets.clear();
         Player carrier = Bukkit.getOnlinePlayers().stream().findFirst().orElse(null);
         if (carrier != null && carrier.isOnline()) {
-            byte[] payload = "RESETALL".getBytes(StandardCharsets.UTF_8);
-            carrier.sendPluginMessage(plugin, CHANNEL, payload);
+            carrier.sendPluginMessage(plugin, CHANNEL, "RESETALL".getBytes(StandardCharsets.UTF_8));
         } else {
             pendingResetAll.set(true);
         }
@@ -108,7 +109,7 @@ public final class PaperProxyMessenger implements PluginMessageListener {
         }
         if (!pendingResets.isEmpty()) {
             for (UUID uuid : pendingResets) {
-                carrier.sendPluginMessage(plugin, CHANNEL, ("RESET|" + uuid).getBytes(StandardCharsets.UTF_8));
+                carrier.sendPluginMessage(plugin, CHANNEL, ("RESET|" + uuid + "|-").getBytes(StandardCharsets.UTF_8));
                 pendingResets.remove(uuid);
             }
         }
@@ -132,31 +133,60 @@ public final class PaperProxyMessenger implements PluginMessageListener {
     public void onPluginMessageReceived(@NotNull String channel, @NotNull Player player, byte @NotNull [] message) {
         if (!CHANNEL.equals(channel)) return;
         String raw = new String(message, StandardCharsets.UTF_8).trim();
-        if ("RESETALL".equals(raw)) {
-            plugin.getRankService().applySyncedResetAll();
-            return;
-        }
-        String[] parts = raw.split("\\|", 3);
-        if (parts.length < 2) return;
+        String[] parts = raw.split("\\|");
+        if (parts.length == 0) return;
 
         String action = parts[0].trim();
-        if ("RESET".equals(action)) {
-            try {
-                UUID targetUuid = UUID.fromString(parts[1].trim());
-                plugin.getRankService().applySyncedReset(targetUuid);
-            } catch (IllegalArgumentException ignored) {
-            }
+        if ("RESETALL".equals(action)) {
+            long epoch = parts.length >= 2 ? parseEpoch(parts[1]) : System.currentTimeMillis();
+            plugin.getRankService().applySyncedResetAll(epoch);
             return;
         }
+        if (parts.length < 2) return;
 
-        if (parts.length < 3 || !"SYNC".equals(action)) return;
-        try {
-            UUID targetUuid = UUID.fromString(parts[1].trim());
-            String rankId = parts[2].trim();
-            if (!rankId.isEmpty()) {
-                plugin.getRankService().applySyncedRank(targetUuid, rankId);
+        UUID targetUuid = parseUuid(parts[1]);
+        if ("RESET".equals(action)) {
+            String name = (parts.length >= 3 && !parts[2].trim().equals("-")) ? parts[2].trim() : "";
+            long epoch = parts.length >= 4 ? parseEpoch(parts[3]) : 0L;
+            plugin.getRankService().applySyncedReset(targetUuid, name, epoch);
+            return;
+        }
+        if ("NONE".equals(action)) {
+            String name = (parts.length >= 3 && !parts[2].trim().equals("-")) ? parts[2].trim() : "";
+            long epoch = parts.length >= 4 ? parseEpoch(parts[3]) : 0L;
+            plugin.getRankService().applySyncedNone(targetUuid, name, epoch);
+            return;
+        }
+        if ("SYNC".equals(action)) {
+            if (parts.length >= 4) {
+                String name = parts[2].trim().equals("-") ? "" : parts[2].trim();
+                String rankId = parts[3].trim();
+                long epoch = parts.length >= 5 ? parseEpoch(parts[4]) : 0L;
+                if (!rankId.isEmpty()) {
+                    plugin.getRankService().applySyncedRank(targetUuid, name, rankId, epoch);
+                }
+            } else if (parts.length == 3) {
+                String rankId = parts[2].trim();
+                if (!rankId.isEmpty()) {
+                    plugin.getRankService().applySyncedRank(targetUuid, "", rankId, 0L);
+                }
             }
-        } catch (IllegalArgumentException ignored) {
+        }
+    }
+
+    private UUID parseUuid(String raw) {
+        try {
+            return UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private long parseEpoch(String raw) {
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ex) {
+            return 0L;
         }
     }
 }

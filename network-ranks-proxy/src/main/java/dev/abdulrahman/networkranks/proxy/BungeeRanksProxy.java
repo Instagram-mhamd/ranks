@@ -24,13 +24,14 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
     public void onEnable() {
         this.db = new ProxyRankDatabase(getDataFolder().toPath());
         getProxy().registerChannel(ProxyRankDatabase.CHANNEL);
+        getProxy().registerChannel(ProxyRankDatabase.SMPCORE_CHANNEL);
         getProxy().getPluginManager().registerListener(this, this);
         getProxy().getPluginManager().registerCommand(this, new Command("netrank", "networkranks.admin") {
             @Override
             public void execute(CommandSender sender, String[] args) {
                 if (args.length == 1 && args[0].equalsIgnoreCase("resetall")) {
-                    db.clearAllRanks();
-                    broadcastPayload(ProxyRankDatabase.encodeResetAll());
+                    long epoch = db.clearAllRanks();
+                    broadcastPayload(ProxyRankDatabase.encodeResetAll(epoch));
                     sender.sendMessage(new TextComponent(ChatColor.GREEN + "Cleared all stored network ranks across all servers."));
                     return;
                 }
@@ -42,17 +43,26 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
                 String rankId = args[1];
                 ProxiedPlayer online = getProxy().getPlayer(targetName);
                 UUID uuid = online != null ? online.getUniqueId() : db.findUuidByName(targetName);
-                if (uuid == null) {
-                    db.setPendingNameRank(targetName, rankId);
-                    sender.sendMessage(new TextComponent(ChatColor.AQUA + "Queued rank [" + rankId + "] for " + targetName + " upon next join."));
+                String exactName = online != null ? online.getName() : targetName;
+                if (rankId.equalsIgnoreCase("Member")) {
+                    db.removeRank(uuid, exactName);
+                    broadcastPayload(ProxyRankDatabase.encodeReset(
+                            uuid != null ? uuid : new UUID(0L, 0L), exactName, db.getResetEpoch()));
+                    sender.sendMessage(new TextComponent(ChatColor.GREEN + "Reset rank for " + exactName + " to Member across all servers."));
                     return;
                 }
-                db.setRank(uuid, rankId);
-                broadcastRank(uuid, rankId);
-                sender.sendMessage(new TextComponent(ChatColor.GREEN + "Synced rank [" + rankId + "] for " + targetName + " across all servers."));
+                if (uuid == null) {
+                    db.setPendingNameRank(exactName, rankId);
+                    broadcastPayload(ProxyRankDatabase.encodeSync(new UUID(0L, 0L), exactName, rankId, db.getResetEpoch()));
+                    sender.sendMessage(new TextComponent(ChatColor.AQUA + "Queued rank [" + rankId + "] for " + exactName + " across network."));
+                    return;
+                }
+                db.setRank(uuid, exactName, rankId);
+                broadcastRank(uuid, exactName, rankId);
+                sender.sendMessage(new TextComponent(ChatColor.GREEN + "Synced rank [" + rankId + "] for " + exactName + " across all servers."));
             }
         });
-        getLogger().info("NetworkRanks-Proxy (BungeeCord/Waterfall) enabled successfully.");
+        getLogger().info("NetworkRanks-Proxy (BungeeCord/Waterfall) enabled successfully (netranks:sync & smpcore:ranks).");
     }
 
     @EventHandler
@@ -61,22 +71,28 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
         db.recordName(player.getUniqueId(), player.getName());
         String pending = db.consumePendingNameRank(player.getName());
         if (pending != null && !pending.isBlank()) {
-            db.setRank(player.getUniqueId(), pending);
+            db.setRank(player.getUniqueId(), player.getName(), pending);
         }
-        String stored = db.getRank(player.getUniqueId());
-        if (stored == null || stored.isBlank()) return;
 
         ServerInfo info = event.getServer().getInfo();
-        getProxy().getScheduler().schedule(this, () -> {
-            if (!info.getPlayers().isEmpty()) {
-                info.sendData(ProxyRankDatabase.CHANNEL, ProxyRankDatabase.encodeSync(player.getUniqueId(), stored));
-            }
-        }, 250, TimeUnit.MILLISECONDS);
+        Runnable pushTask = () -> {
+            if (info.getPlayers().isEmpty()) return;
+            String stored = db.getRank(player.getUniqueId(), player.getName());
+            long epoch = db.getResetEpoch();
+            byte[] payload = (stored != null && !stored.isBlank())
+                    ? ProxyRankDatabase.encodeSync(player.getUniqueId(), player.getName(), stored, epoch)
+                    : ProxyRankDatabase.encodeNone(player.getUniqueId(), player.getName(), epoch);
+            sendBoth(info, payload);
+        };
+
+        getProxy().getScheduler().schedule(this, pushTask, 500, TimeUnit.MILLISECONDS);
+        getProxy().getScheduler().schedule(this, pushTask, 1500, TimeUnit.MILLISECONDS);
     }
 
     @EventHandler
     public void onPluginMessage(PluginMessageEvent event) {
-        if (!ProxyRankDatabase.CHANNEL.equals(event.getTag())) return;
+        if (!ProxyRankDatabase.CHANNEL.equals(event.getTag())
+                && !ProxyRankDatabase.SMPCORE_CHANNEL.equals(event.getTag())) return;
         event.setCancelled(true);
 
         if (!(event.getSender() instanceof Server sourceServer)) {
@@ -84,8 +100,8 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
         }
 
         if (ProxyRankDatabase.isResetAll(event.getData())) {
-            db.clearAllRanks();
-            broadcastPayload(ProxyRankDatabase.encodeResetAll());
+            long epoch = db.clearAllRanks();
+            broadcastPayload(ProxyRankDatabase.encodeResetAll(epoch));
             return;
         }
 
@@ -93,11 +109,19 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
         if (namePacket != null) {
             ProxiedPlayer online = getProxy().getPlayer(namePacket.playerName());
             UUID resolved = online != null ? online.getUniqueId() : db.findUuidByName(namePacket.playerName());
+            String exactName = online != null ? online.getName() : namePacket.playerName();
+            if (namePacket.rankId().equalsIgnoreCase("Member")) {
+                db.removeRank(resolved, exactName);
+                broadcastPayload(ProxyRankDatabase.encodeReset(
+                        resolved != null ? resolved : new UUID(0L, 0L), exactName, db.getResetEpoch()));
+                return;
+            }
             if (resolved != null) {
-                db.setRank(resolved, namePacket.rankId());
-                broadcastRank(resolved, namePacket.rankId());
+                db.setRank(resolved, exactName, namePacket.rankId());
+                broadcastRank(resolved, exactName, namePacket.rankId());
             } else {
-                db.setPendingNameRank(namePacket.playerName(), namePacket.rankId());
+                db.setPendingNameRank(exactName, namePacket.rankId());
+                broadcastPayload(ProxyRankDatabase.encodeSync(new UUID(0L, 0L), exactName, namePacket.rankId(), db.getResetEpoch()));
             }
             return;
         }
@@ -105,28 +129,49 @@ public final class BungeeRanksProxy extends Plugin implements Listener {
         ProxyRankDatabase.RankPacket packet = ProxyRankDatabase.decode(event.getData());
         if (packet == null) return;
 
+        ProxiedPlayer onlineByUuid = getProxy().getPlayer(packet.uuid());
+        String resolvedName = !packet.playerName().isEmpty()
+                ? packet.playerName()
+                : (onlineByUuid != null ? onlineByUuid.getName() : "");
+
+        if (!resolvedName.isEmpty()) {
+            db.recordName(packet.uuid(), resolvedName);
+        }
+
         if ("GET".equals(packet.action())) {
-            String stored = db.getRank(packet.uuid());
-            if (stored != null && !stored.isBlank()) {
-                sourceServer.getInfo().sendData(ProxyRankDatabase.CHANNEL, ProxyRankDatabase.encodeSync(packet.uuid(), stored));
-            }
+            String stored = db.getRank(packet.uuid(), resolvedName);
+            long epoch = db.getResetEpoch();
+            byte[] payload = (stored != null && !stored.isBlank())
+                    ? ProxyRankDatabase.encodeSync(packet.uuid(), resolvedName, stored, epoch)
+                    : ProxyRankDatabase.encodeNone(packet.uuid(), resolvedName, epoch);
+            sendBoth(sourceServer.getInfo(), payload);
         } else if ("RESET".equals(packet.action())) {
-            db.removeRank(packet.uuid());
-            broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid()));
+            db.removeRank(packet.uuid(), resolvedName);
+            broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid(), resolvedName, db.getResetEpoch()));
         } else if ("SET".equals(packet.action()) && !packet.rankId().isEmpty()) {
-            db.setRank(packet.uuid(), packet.rankId());
-            broadcastRank(packet.uuid(), packet.rankId());
+            if (packet.rankId().equalsIgnoreCase("Member")) {
+                db.removeRank(packet.uuid(), resolvedName);
+                broadcastPayload(ProxyRankDatabase.encodeReset(packet.uuid(), resolvedName, db.getResetEpoch()));
+            } else {
+                db.setRank(packet.uuid(), resolvedName, packet.rankId());
+                broadcastRank(packet.uuid(), resolvedName, packet.rankId());
+            }
         }
     }
 
-    private void broadcastRank(UUID uuid, String rankId) {
-        broadcastPayload(ProxyRankDatabase.encodeSync(uuid, rankId));
+    private void sendBoth(ServerInfo info, byte[] payload) {
+        info.sendData(ProxyRankDatabase.CHANNEL, payload);
+        info.sendData(ProxyRankDatabase.SMPCORE_CHANNEL, payload);
+    }
+
+    private void broadcastRank(UUID uuid, String playerName, String rankId) {
+        broadcastPayload(ProxyRankDatabase.encodeSync(uuid, playerName, rankId, db.getResetEpoch()));
     }
 
     private void broadcastPayload(byte[] payload) {
         for (ServerInfo info : getProxy().getServers().values()) {
             if (!info.getPlayers().isEmpty()) {
-                info.sendData(ProxyRankDatabase.CHANNEL, payload);
+                sendBoth(info, payload);
             }
         }
     }
