@@ -1,0 +1,26 @@
+name: NetworkRanks
+version: '${project.version}'
+main: dev.abdulrahman.networkranks.paper.NetworkRanksPlugin
+api-version: '1.20'
+authors: [ DEV ABDULRAHMAN ]
+description: Dedicated Cross-Server Ranks Plugin for Lobby & Sub-Servers
+softdepend: [ PlaceholderAPI ]
+
+commands:
+  ranks:
+    description: View ranks or grant ranks via Anvil GUI (OP/Owner)
+    aliases: [ rank ]
+  setrank:
+    description: Set a player's rank across the whole network
+    permission: networkranks.admin
+  ranksreload:
+    description: Reload ranks.yml and config.yml
+    permission: networkranks.admin
+  ranksreset:
+    description: Reset a player or all players back to default rank (Member) across the network
+    permission: networkranks.admin
+
+permissions:
+  networkranks.admin:
+    description: Manage network ranks via /setrank, /ranks GUI, /ranksreset, and /ranksreload
+    default: op

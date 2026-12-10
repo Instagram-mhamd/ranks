@@ -1,0 +1,5 @@
+name: NetworkRanks-Proxy
+main: dev.abdulrahman.networkranks.proxy.BungeeRanksProxy
+version: 1.0.0
+author: DEV ABDULRAHMAN
+description: Dedicated Cross-Server Ranks Proxy Plugin (No MySQL Needed)

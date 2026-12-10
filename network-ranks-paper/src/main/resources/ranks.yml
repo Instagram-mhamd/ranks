@@ -1,0 +1,45 @@
+default-rank: "Member"
+
+ranks:
+  Member:
+    weight: 1
+    display-name: "&7Member"
+    pill-prefix: "&7▌&8&l MEMBER &7▐ "
+    tab-color: "&7"
+    material: "IRON_INGOT"
+    permissions: []
+
+  VIP:
+    weight: 2
+    display-name: "&bVIP"
+    pill-prefix: "&b▌&3&l VIP &b▐ "
+    tab-color: "&b"
+    material: "DIAMOND"
+    permissions: []
+
+  MVP:
+    weight: 3
+    display-name: "&9MVP"
+    pill-prefix: "&9▌&1&l MVP &9▐ "
+    tab-color: "&9"
+    material: "EMERALD"
+    permissions: []
+
+  Admin:
+    weight: 4
+    display-name: "&cAdmin"
+    pill-prefix: "&c▌&4&l ADMIN &c▐ "
+    tab-color: "&c"
+    material: "REDSTONE_BLOCK"
+    permissions:
+      - "networkranks.staff"
+
+  Owner:
+    weight: 5
+    display-name: "&4Owner"
+    pill-prefix: "&8▌&4&l OWNER &8▐ "
+    tab-color: "&4"
+    material: "NETHER_STAR"
+    permissions:
+      - "networkranks.admin"
+      - "networkranks.staff"
